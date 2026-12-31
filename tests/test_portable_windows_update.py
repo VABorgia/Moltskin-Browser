@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 import sys
+
+import httpx
+import pytest
 
 from moltskin.services.core import portable_windows_update as pwu
 from moltskin.services.core import updater
@@ -47,6 +52,53 @@ def test_detect_windows_portable_root(tmp_path, monkeypatch):
     (root / "Browser" / "chrome.exe").unlink()
     monkeypatch.setattr(updater.sys, "platform", "win32")
     assert updater.detect_windows_portable_root() is None
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["portable", "inno-setup"])
+def test_windows_update_uses_only_the_matching_handoff(data_dir, monkeypatch, installed):
+    root = _fake_portable_root(data_dir)
+    if installed:
+        (root / "unins000.exe").touch()
+    monkeypatch.setattr(updater.config, "ROOT", root)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    setup = "Moltskin-99.0.0-Setup-x64.exe"
+    archive = "Moltskin-99.0.0-Windows-x64.zip"
+    payload = b"test release"
+    digest = hashlib.sha256(payload).hexdigest()
+    assets = [
+        {"name": name, "browser_download_url": f"https://example.org/{name}"}
+        for name in (setup, archive, "SHA256SUMS.txt")
+    ]
+
+    def respond(request):
+        if request.url.path.endswith("/SHA256SUMS.txt"):
+            return httpx.Response(200, text=f"{digest}  {setup}\n{digest}  {archive}\n")
+        if request.url.path in (f"/{setup}", f"/{archive}"):
+            return httpx.Response(200, content=payload)
+        return httpx.Response(200, json=[{"tag_name": "v99.0.0", "assets": assets}])
+
+    client = httpx.Client
+    monkeypatch.setattr(updater.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond)))
+    manager = updater.UpdateManager()
+    events = []
+    monkeypatch.setattr(pwu, "spawn_apply", lambda path, dest, version: events.append((path.name, dest, version)))
+    monkeypatch.setattr(updater.launcher, "stop_all_active", lambda actor: events.append(actor))
+    monkeypatch.setattr(updater.os, "startfile", lambda path: events.append(Path(path).name), raising=False)
+    monkeypatch.setattr(manager, "_schedule_windows_installer_handoff_exit", lambda: events.append("exit"))
+    # Exercise the real installer handoff condition with shutdown stubbed out.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    info = manager.check_for_updates()
+    assert info["asset_name"] == (setup if installed else archive)
+    assert info["can_auto_install"] is (not installed)
+    assert manager.current_info()["can_auto_replace"] is (not installed)
+    manager._run_download_and_apply(info)
+    if installed:
+        assert events == ["self-update", setup, "exit"]
+        assert manager.current_info()["job"]["state"] == "ready_manual"
+    else:
+        assert events == [(archive, root, "99.0.0")]
+        assert manager.current_info()["job"]["state"] == "applying"
 
 
 def test_spawn_apply_copies_helper_and_launches_extract(tmp_path, monkeypatch):
