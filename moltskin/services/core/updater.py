@@ -163,11 +163,49 @@ def get_update_channel_info(
     }
 
 
+def detect_windows_portable_root() -> Path | None:
+    """Return the root of an extracted portable Windows bundle, or None.
+
+    A portable bundle keeps ``VERSION``, ``python/pythonw.exe`` and
+    ``Browser/chrome.exe`` next to the ``moltskin`` package. The Inno Setup
+    installer targets ``%LOCALAPPDATA%\\Moltskin`` instead of that folder, so
+    portable installs must update in place from the release ZIP.
+    """
+    if sys.platform != "win32":
+        return None
+    root = config.ROOT
+    try:
+        if (
+            (root / "VERSION").is_file()
+            and (root / "python" / "pythonw.exe").is_file()
+            and (root / "Browser" / "chrome.exe").is_file()
+        ):
+            return root
+    except OSError:
+        return None
+    return None
+
+
+def _replace_with_retry(source: Path, target: Path, attempts: int = 8) -> None:
+    """``os.replace`` that tolerates antivirus scanning the freshly written file."""
+    last: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            last = exc
+            time.sleep(0.5 + attempt * 0.5)
+    if last is not None:
+        raise last
+
+
 def _pick_platform_asset(
     assets: list[dict[str, Any]],
     *,
     sys_platform: str | None = None,
     machine: str | None = None,
+    prefer_portable_zip: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     plat = sys_platform or sys.platform
     arch = (machine or platform.machine()).lower()
@@ -196,10 +234,10 @@ def _pick_platform_asset(
             if any(tok in low for tok in arch_tokens):
                 score += 20
         elif plat == "win32":
-            if low.endswith((".exe", ".msi")):
+            if low.endswith(".zip") and ("win" in low or "windows" in low):
+                score += 140 if prefer_portable_zip else 60
+            elif low.endswith((".exe", ".msi")):
                 score += 100
-            elif low.endswith(".zip") and ("win" in low or "windows" in low):
-                score += 60
             else:
                 continue
             if any(tok in low for tok in arch_tokens):
@@ -297,10 +335,13 @@ class UpdateManager:
     def current_info(self) -> dict[str, Any]:
         ch = get_update_channel_info()
         app_bundle = ch["bundle"]
+        portable_root = detect_windows_portable_root()
         can_auto = bool(
             not ch["channel_isolated"]
-            and app_bundle is not None
-            and os.access(app_bundle.parent, os.W_OK)
+            and (
+                (app_bundle is not None and os.access(app_bundle.parent, os.W_OK))
+                or (portable_root is not None and os.access(portable_root, os.W_OK))
+            )
         )
         with self._lock:
             return {
@@ -493,14 +534,28 @@ class UpdateManager:
         raw_tag = str(target_rel.get("tag_name") or "").strip()
         latest_ver = raw_tag[1:] if raw_tag.lower().startswith("v") else raw_tag
         has_update = parse_version_key(latest_ver) > cur_key
-        asset, sha_asset = _pick_platform_asset(target_rel.get("assets") or [])
+        portable_root = detect_windows_portable_root()
+        asset, sha_asset = _pick_platform_asset(
+            target_rel.get("assets") or [],
+            prefer_portable_zip=portable_root is not None,
+        )
         app_bundle = detect_enclosing_app_bundle()
+        asset_name_low = str(asset.get("name", "")).lower() if asset else ""
         can_auto = bool(
             has_update
             and asset is not None
-            and str(asset.get("name", "")).lower().endswith(".dmg")
-            and app_bundle is not None
-            and os.access(app_bundle.parent, os.W_OK)
+            and (
+                (
+                    asset_name_low.endswith(".dmg")
+                    and app_bundle is not None
+                    and os.access(app_bundle.parent, os.W_OK)
+                )
+                or (
+                    portable_root is not None
+                    and asset_name_low.endswith(".zip")
+                    and os.access(portable_root, os.W_OK)
+                )
+            )
         )
 
         result = {
@@ -638,7 +693,16 @@ class UpdateManager:
                 part_file.unlink(missing_ok=True)
                 raise RuntimeError("安装包 SHA-256 校验不一致，已拦截不完整文件，请重试")
 
-            os.replace(part_file, dest_file)
+            _replace_with_retry(part_file, dest_file)
+
+            portable_root = detect_windows_portable_root()
+            if (
+                sys.platform == "win32"
+                and portable_root is not None
+                and dest_file.suffix.lower() == ".zip"
+            ):
+                self._apply_windows_portable_update(dest_file, portable_root, str(info["latest_version"]))
+                return
 
             app_bundle = detect_enclosing_app_bundle()
             if (
@@ -681,6 +745,18 @@ class UpdateManager:
                 error=str(exc) or "下载更新失败",
                 message="",
             )
+
+    def _apply_windows_portable_update(self, zip_path: Path, target_root: Path, version: str) -> None:
+        """Replace an extracted portable Windows bundle in place with the verified ZIP."""
+        from . import portable_windows_update
+
+        self._set_job(
+            state="applying",
+            percent=100,
+            saved_path=str(zip_path),
+            message=f"校验通过，正在就地升级至 v{version}（面板将自动重启）…",
+        )
+        portable_windows_update.spawn_apply(zip_path, target_root, version)
 
     def _apply_macos_dmg_update(self, dmg_path: Path, target_app: Path, version: str) -> None:
         """Mount verified DMG, check signature, spawn detached atomic replacer, and relaunch."""
