@@ -97,7 +97,7 @@ def test_windows_update_uses_only_the_matching_handoff(data_dir, monkeypatch, in
         assert events == ["self-update", setup, "exit"]
         assert manager.current_info()["job"]["state"] == "ready_manual"
     else:
-        assert events == [(archive, root, "99.0.0")]
+        assert events == ["self-update", (archive, root, "99.0.0")]
         assert manager.current_info()["job"]["state"] == "applying"
 
 
@@ -156,3 +156,56 @@ def test_copy_phase_replaces_app_tree_but_never_touches_data(tmp_path, monkeypat
     assert (root / "VERSION").read_text(encoding="ascii").strip() == "1.0.21"
     assert (root / "moltskin" / "app.py").read_text(encoding="utf-8") == "new"
     assert (root / "data" / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path):
+    import zipfile
+
+    bad_traversal = tmp_path / "traversal.zip"
+    with zipfile.ZipFile(bad_traversal, "w") as zf:
+        zf.writestr("../escape.txt", "boom")
+    with pytest.raises(ValueError, match="traversal|unsafe"):
+        pwu._safe_extract_zip(bad_traversal, tmp_path / "stage1")
+    assert not (tmp_path / "escape.txt").exists()
+
+    bad_symlink = tmp_path / "symlink.zip"
+    with zipfile.ZipFile(bad_symlink, "w") as zf:
+        info = zipfile.ZipInfo("Moltskin/link")
+        info.external_attr = (0o120777) << 16
+        zf.writestr(info, "/etc/passwd")
+    with pytest.raises(ValueError, match="symlink"):
+        pwu._safe_extract_zip(bad_symlink, tmp_path / "stage2")
+
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("Moltskin-1.0.22-Windows-x64/", "")
+        zf.writestr("Moltskin-1.0.22-Windows-x64/VERSION", "1.0.22\n")
+    pwu._safe_extract_zip(good_zip, tmp_path / "stage3")
+    assert (tmp_path / "stage3" / "Moltskin-1.0.22-Windows-x64" / "VERSION").read_text(encoding="ascii").strip() == "1.0.22"
+
+
+def test_relaunch_prefers_native_launcher_exe_over_vbs(tmp_path, monkeypatch):
+    root = _fake_portable_root(tmp_path)
+    (root / "Moltskin.exe").write_bytes(b"MZ")
+    (root / "Start Moltskin.vbs").write_text("WScript.Quit", encoding="ascii")
+    launched = []
+    monkeypatch.setattr(pwu.subprocess, "Popen", lambda cmd, **kw: launched.append(cmd) or object())
+
+    pwu._relaunch(root, root / "data" / "updates" / "apply_update.log")
+    assert launched == [[str(root / "Moltskin.exe")]]
+
+
+def test_cleanup_stale_staging_reclaims_old_dirs_and_keeps_active_interpreter(tmp_path, monkeypatch):
+    root = _fake_portable_root(tmp_path)
+    old_stage = root / "data" / "updates" / "staging-1.0.21"
+    active_stage = root / "data" / "updates" / "staging-1.0.22"
+    (old_stage / "python").mkdir(parents=True)
+    (active_stage / "python").mkdir(parents=True)
+    active_exe = active_stage / "python" / "pythonw.exe"
+    active_exe.write_bytes(b"")
+    monkeypatch.setattr(pwu.sys, "executable", str(active_exe))
+
+    removed = pwu.cleanup_stale_staging_for_root(root)
+    assert removed == 1
+    assert not old_stage.exists()
+    assert active_stage.exists()

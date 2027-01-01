@@ -787,8 +787,14 @@ class UpdateManager:
             state="applying",
             percent=100,
             saved_path=str(zip_path),
-            message=f"校验通过，正在就地升级至 v{version}（面板将自动重启）…",
+            message=f"校验通过，正在安全保存窗口状态并升级至 v{version}（面板将自动重启）…",
         )
+        # Flush & gracefully close any active fingerprint browsers and checkpoint SQLite
+        # before phase 1 stops remaining Moltskin processes inside the install directory.
+        try:
+            launcher.stop_all_active(actor="self-update")
+        except Exception:  # noqa: BLE001
+            pass
         portable_windows_update.spawn_apply(zip_path, target_root, version)
 
     def _apply_macos_dmg_update(self, dmg_path: Path, target_app: Path, version: str) -> None:

@@ -321,6 +321,21 @@ async def lifespan(app: FastAPI):
             Thread(target=_sync_optin_skills, daemon=True).start()
         if db.get_setting("direct_ip_probe_enabled", True):
             proxy_checker.warm_direct_ip_async()
+        if sys.platform == "win32":
+            def _cleanup_portable_staging() -> None:
+                import time as _t
+
+                _t.sleep(3.0)
+                try:
+                    from . import portable_windows_update
+
+                    portable_windows_update.cleanup_stale_staging_for_root(
+                        config.ROOT, data_dir=config.DATA_DIR
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            Thread(target=_cleanup_portable_staging, daemon=True).start()
     try:
         yield
     finally:

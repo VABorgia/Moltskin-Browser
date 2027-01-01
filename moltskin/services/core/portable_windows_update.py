@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -135,7 +136,11 @@ def _relaunch(root: Path, log_path: Path) -> None:
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
     try:
-        if vbs.is_file() and launcher.is_file():
+        if launcher.is_file():
+            subprocess.Popen(
+                [str(launcher)], cwd=str(root), close_fds=True, creationflags=flags
+            )
+        elif vbs.is_file():
             subprocess.Popen(
                 ["wscript.exe", str(vbs)], cwd=str(root), close_fds=True, creationflags=flags
             )
@@ -158,13 +163,57 @@ def _relaunch(root: Path, log_path: Path) -> None:
         _log(log_path, f"重新启动失败: {exc}")
 
 
-def _cleanup_stale_staging(updates_dir: Path, keep: Path | None, log_path: Path) -> None:
+def _safe_extract_zip(zip_path: str | Path, staging: Path) -> None:
+    """Extract zip_path into staging after rejecting traversal, drive paths, and symlinks."""
+    staging_resolved = staging.resolve()
+    with zipfile.ZipFile(zip_path) as archive:
+        members = archive.infolist()
+        for info in members:
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or ":" in raw_name.split("/", 1)[0]:
+                raise ValueError(f"unsafe archive member path: {info.filename!r}")
+            parts = PurePosixPath(raw_name).parts
+            if any(part in ("..", "") for part in parts):
+                raise ValueError(f"path traversal in archive member: {info.filename!r}")
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"symlink not allowed in portable archive: {info.filename!r}")
+            dest = (staging_resolved / Path(*parts)).resolve()
+            if dest != staging_resolved and staging_resolved not in dest.parents:
+                raise ValueError(f"archive member escapes staging dir: {info.filename!r}")
+        archive.extractall(staging_resolved)
+
+
+def _cleanup_stale_staging(updates_dir: Path, keep: Path | None, log_path: Path | None = None) -> int:
+    removed = 0
+    if not updates_dir.is_dir():
+        return 0
+    try:
+        current_exe = Path(sys.executable).resolve()
+    except OSError:
+        current_exe = None
     for path in updates_dir.glob("staging-*"):
         if not path.is_dir() or (keep is not None and path == keep):
             continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if current_exe is not None and (current_exe == resolved or resolved in current_exe.parents):
+            continue
         shutil.rmtree(path, ignore_errors=True)
         if not path.exists():
-            _log(log_path, f"已清理旧的暂存目录 {path.name}")
+            removed += 1
+            if log_path is not None:
+                _log(log_path, f"已清理旧的暂存目录 {path.name}")
+    return removed
+
+
+def cleanup_stale_staging_for_root(root: Path, *, data_dir: Path | None = None) -> int:
+    """Reclaim leftover ``data/updates/staging-*`` directories after a portable upgrade relaunches."""
+    base_data = Path(data_dir) if data_dir is not None else (Path(root) / DATA_DIRNAME)
+    updates_dir = base_data / "updates"
+    return _cleanup_stale_staging(updates_dir, keep=None, log_path=updates_dir / LOG_NAME)
 
 
 def _phase_extract(args: argparse.Namespace, root: Path, log_path: Path) -> int:
@@ -175,8 +224,12 @@ def _phase_extract(args: argparse.Namespace, root: Path, log_path: Path) -> int:
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
     _log(log_path, f"解压更新包 {Path(args.zip_path).name} -> {staging}")
-    with zipfile.ZipFile(args.zip_path) as archive:
-        archive.extractall(staging)
+    try:
+        _safe_extract_zip(args.zip_path, staging)
+    except Exception as exc:  # noqa: BLE001
+        _log(log_path, f"更新包安全校验或解压失败，已中止: {exc}")
+        shutil.rmtree(staging, ignore_errors=True)
+        return 2
 
     tops = [path for path in staging.iterdir() if path.is_dir()]
     if len(tops) != 1:
